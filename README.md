@@ -7,12 +7,12 @@ private stories - from one command. Paste a link, that's it.
 
 **macOS / Linux**
 ```sh
-curl -fsSL https://raw.githubusercontent.com/starman104/hoard/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USERNAME/hoard/main/install.sh | sh
 ```
 
 **Windows (PowerShell)**
 ```powershell
-irm https://raw.githubusercontent.com/starman104/hoard/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/YOUR_GITHUB_USERNAME/hoard/main/install.ps1 | iex
 ```
 
 Open a **new** terminal afterwards - `hoard` then works from any folder. The installer needs Python 3.10+ and puts
@@ -30,9 +30,13 @@ hoard 'https://youtu.be/abc123' --audio    # mp3 + bitrate choice (YouTube only)
 hoard 'https://www.instagram.com/reel/...' # best quality, no questions
 hoard 'https://www.instagram.com/p/...'    # photo/carousel: pick which items
 hoard                                      # no link? uses the one on your clipboard
+hoard 'https://www.youtube.com/playlist?list=PL...'          # whole playlist -> its own folder
+hoard 'https://www.youtube.com/playlist?list=PL...' --audio  # ...as mp3s
 ```
 
-A folder picker asks where to save (it remembers the last one).
+A folder picker asks where to save (it remembers the last one). Posts, carousels and stories with several items are saved together in their own sub-folder, named after the first item, so your Downloads folder stays tidy.
+
+**Playlists:** paste a playlist link and hoard lists the videos (pick some with `1,3,5-7`, or Enter for all), asks the quality once, and saves everything to `<your folder>/<playlist name>/` as `01 - Title.mp4`, showing progress for each video. A video that fails doesn't stop the rest; run the same command again and it skips what's already there and retries the failures. For a link to a single video that also contains `&list=...`, hoard downloads just that video - add `--playlist` to get the whole list.
 
 | Command | What it does |
 |---|---|

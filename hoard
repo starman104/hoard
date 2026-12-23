@@ -12,6 +12,7 @@ Usage:
     hoard '<insta post>'                # photo dumps: lists the items, you pick (1,3,5-7)
     hoard --doctor                      # check your setup (Python, yt-dlp, JS runtime, ffmpeg)
     hoard --update                      # update yt-dlp + helpers (fixes most YouTube breakage)
+    hoard 'youtube playlist link'       # whole playlist -> its own folder (add --audio for mp3s)
     hoard --setup-shell                 # ONE-TIME: lets you paste links WITHOUT quotes (zsh)
     hoard --self-update                 # update hoard itself from GitHub
     hoard                               # no link given: uses the link on your clipboard
@@ -1325,6 +1326,152 @@ def progress_hook(d):
 
 
 # ------------------------------------------------------------------- main
+# --------------------------------------------------------- YouTube playlists
+def playlist_id(url):
+    """The playlist id if this is a pure playlist link (youtube.com/playlist?list=...), else None."""
+    if "://" not in url:
+        url = "https://" + url
+    u = urlparse(url)
+    ids = parse_qs(u.query).get("list")
+    return ids[0] if ids and u.path.rstrip("/") == "/playlist" else None
+
+
+def _list_id(url):
+    if "://" not in url:
+        url = "https://" + url
+    ids = parse_qs(urlparse(url).query).get("list")
+    return ids[0] if ids else None
+
+
+def playlist_flow(yt_dlp, base_opts, url, audio):
+    """Whole playlist: list it, pick videos, pick quality once, save into <folder>/<playlist name>/
+    as '01 - Title.mp4' with a per-video progress line. A video that fails doesn't stop the rest."""
+    plid = playlist_id(url) or _list_id(url)
+    list_url = f"https://www.youtube.com/playlist?list={plid}"
+    print("Looking up playlist... (can take a few seconds)")
+    flat = dict(base_opts, noplaylist=False, extract_flat="in_playlist")
+    try:
+        with yt_dlp.YoutubeDL(flat) as ydl:
+            info = ydl.extract_info(list_url, download=False)
+    except KeyboardInterrupt:
+        print("\nStopped.")
+        sys.exit(130)
+    except Exception as e:
+        report_failure(e, "youtube")
+    entries = [e for e in (info or {}).get("entries") or [] if e and e.get("id")]
+    if not entries:
+        report_failure("the playlist is empty, private, or couldn't be read", "youtube")
+    name = info.get("title") or "playlist"
+    n = len(entries)
+    labels = [(e.get("title") or e["id"]) for e in entries]
+    chosen = ask_items(["video"] * n, labels, f"\nPlaylist: {name}  ({n} video{'s' if n != 1 else ''})\n")
+    width = max(2, len(str(n)))
+
+    def watch(e):
+        return f"https://www.youtube.com/watch?v={e['id']}"
+
+    # quality: look at the first video that opens, ask once, apply to all (closest available per video)
+    probe = None
+    for idx in chosen[:4]:
+        try:
+            with yt_dlp.YoutubeDL(dict(base_opts)) as ydl:
+                probe = ydl.extract_info(watch(entries[idx - 1]), download=False)
+            if probe:
+                break
+        except KeyboardInterrupt:
+            print("\nStopped.")
+            sys.exit(130)
+        except Exception:
+            continue
+    if not probe:
+        report_failure("none of the first videos in this playlist could be opened", "youtube")
+    kbps = None
+    if audio:
+        abrs = sorted({round(f["abr"]) for f in probe.get("formats", []) if f.get("abr")
+                       and f.get("vcodec") in (None, "none") and f.get("acodec") not in (None, "none")})
+        if len(abrs) > 1:
+            kbps = ask_audio_quality(abrs)
+        elif abrs:
+            kbps = abrs[0]
+        fmt = f"ba[abr<={kbps}]/ba/b" if kbps else "ba/b"
+        sort = ["abr"]
+    else:
+        heights = sorted({f["height"] for f in probe.get("formats", [])
+                          if f.get("height") and f.get("vcodec") not in (None, "none")})
+        if not heights:
+            report_failure("YouTube returned no downloadable video formats", "youtube")
+        h = ask_quality(heights)
+        print("(videos that don't have that exact quality get the closest one below it)")
+        fmt = f"bv*[height={h}]+ba/b[height={h}]/bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"
+        sort = ["res", "vcodec:h264", "acodec:aac"]
+
+    state = load_state()
+    print("\nPick a folder in the " + where_word() + "...")
+    parent = choose_folder(state.get("last_folder"))
+    if not parent:
+        die("Cancelled - nothing downloaded.", 0)
+    state["last_folder"] = parent
+    save_state(state)
+    folder = os.path.join(parent, safe_dirname(name))   # same folder on a re-run, so it picks up where it left off
+    os.makedirs(folder, exist_ok=True)
+
+    opts = dict(base_opts, noplaylist=True, format=fmt, format_sort=sort, progress_hooks=[progress_hook])
+    if audio:
+        opts["postprocessors"] = [
+            {"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
+             "preferredquality": str(min(kbps, 320)) if kbps else "192"},
+            {"key": "FFmpegMetadata", "add_metadata": True}]
+        opts["postprocessor_hooks"] = [convert_hook]
+    else:
+        opts["merge_output_format"] = "mp4"
+    ext = "mp3" if audio else "mp4"
+    attempts = [None, {"youtube": {"player_client": ["android_vr"]}}]
+
+    print(f"\nDownloading {len(chosen)} video{'s' if len(chosen) != 1 else ''} to {folder}")
+    done, skipped, failed = 0, 0, []
+    for k, idx in enumerate(chosen, 1):
+        e = entries[idx - 1]
+        title = labels[idx - 1]
+        print(f"\n[{k}/{len(chosen)}] {title}")
+        prefix = f"{idx:0{width}d} - "
+        if any(fn.startswith(prefix) and fn.lower().endswith("." + ext) for fn in os.listdir(folder)):
+            print("  already there, skipping")
+            skipped += 1
+            continue
+        run = dict(opts, outtmpl=os.path.join(folder, prefix + "%(title).150B.%(ext)s"))
+        err = None
+        for a, extra in enumerate(attempts):
+            ro = dict(run)
+            if extra:
+                ro["extractor_args"] = extra
+            try:
+                with yt_dlp.YoutubeDL(ro) as ydl:
+                    ydl.extract_info(watch(e), download=True)
+                err = None
+                break
+            except KeyboardInterrupt:
+                print(f"\nStopped. {done} saved so far in {folder}")
+                sys.exit(130)
+            except Exception as ex:
+                err = ex
+                if a + 1 < len(attempts):
+                    print("  That didn't work - retrying a different way...")
+        if err is None:
+            done += 1
+        else:
+            reason = clean_text(err)[:110]
+            print(f"  Skipped: {reason}")
+            failed.append((idx, title, reason))
+
+    print(f"\nDone: {done} saved" + (f", {skipped} already there" if skipped else "") +
+          (f", {len(failed)} failed" if failed else "") + f"  ->  {folder}")
+    for idx, title, reason in failed:
+        print(f"  #{idx} {title}: {reason}")
+    if failed:
+        print("(run the same command again to retry just the failed ones)")
+    sys.exit(0 if not failed or done or skipped else 1)
+
+
 def _fix_console():
     for s in (sys.stdout, sys.stderr):
         try:
@@ -1364,6 +1511,8 @@ def main():
     ap.add_argument("--cookies", metavar="BROWSER",
                     help="use your logged-in browser session (safari, chrome, firefox, ...) "
                          "- helps with Instagram links that demand a login")
+    ap.add_argument("--playlist", action="store_true",
+                    help="YouTube: download the whole playlist a video link belongs to")
     ap.add_argument("--audio", action="store_true",
                     help="YouTube only: download just the audio as an .mp3")
     ap.add_argument("--login", action="store_true",
@@ -1455,6 +1604,11 @@ def main():
         age = ytdlp_age_days()
         if age is not None and age >= 45:
             print(f"(note: your yt-dlp is {age} days old - if this fails, run  hoard --update)")
+
+    if kind == "youtube" and (playlist_id(url) or (args.playlist and _list_id(url))):
+        playlist_flow(yt_dlp, base_opts, url, args.audio)
+    elif args.playlist and kind == "youtube":
+        print("(this link has no playlist in it - downloading just the video)")
 
     # 1. look up the video
     print("Looking up video..." + (" (YouTube can take 10-20 seconds)" if kind == "youtube" else ""))
