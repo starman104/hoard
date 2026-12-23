@@ -104,7 +104,7 @@ def save_state(state):
 
 IS_MAC = sys.platform == "darwin"
 IS_WIN = os.name == "nt"
-REPO = "starman104/hoard"   # install.sh / publish.sh fill this in
+REPO = "YOUR_GITHUB_USERNAME/hoard"   # install.sh / publish.sh fill this in
 RAW_URL = f"https://raw.githubusercontent.com/{REPO}/main/hoard"
 
 
@@ -819,6 +819,21 @@ def item_filename(it):
     return f"{user}_{stamp}{('_' + tail) if tail else ''}{ext}"
 
 
+def safe_dirname(name):
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .")
+    return name[:80] or "hoard"
+
+
+def unique_dir(parent, name):
+    """parent/name, or 'name (2)', 'name (3)'... if that already exists. Not created."""
+    base = safe_dirname(name)
+    path, n = os.path.join(parent, base), 2
+    while os.path.exists(path):
+        path = os.path.join(parent, f"{base} ({n})")
+        n += 1
+    return path
+
+
 def url_expired(url):
     """Instagram CDN links carry their expiry as hex in the 'oe' parameter."""
     try:
@@ -903,6 +918,9 @@ def raw_flow(src):
     save_state(state)
 
     saved = expired = failed = 0
+    if len(chosen) > 1:  # several items: keep them together in their own folder, named after the first
+        folder = os.path.join(folder, safe_dirname(os.path.splitext(item_filename(items[chosen[0] - 1]))[0]))
+        os.makedirs(folder, exist_ok=True)
     print(f"\nSaving {len(chosen)} item{'s' if len(chosen) != 1 else ''} to {folder}")
     for n, idx in enumerate(chosen, 1):
         it = items[idx - 1]
@@ -1210,19 +1228,40 @@ def gallery_dl_flow(url, auth, soft):
     state["last_folder"] = folder
     save_state(state)
 
-    extra = ["-D", folder]
+    bundle = len(chosen) > 1
+    if bundle:  # download into a scratch folder first; it gets renamed after the first item
+        import tempfile
+        work = tempfile.mkdtemp(prefix=".hoard-", dir=folder)
+    else:
+        work = folder
+    extra = ["-D", work]
     if len(chosen) != len(kinds):
         extra += ["--range", ",".join(map(str, chosen))]
     print(f"\nDownloading {len(chosen)} item{'s' if len(chosen) != 1 else ''} to {folder}")
-    before = snapshot_dir(folder)
+    before = snapshot_dir(work)
     res = subprocess.run(gdl_cmd(auth, *extra, url), capture_output=True, text=True)
     remember_err(res.stderr)
     err = (res.stderr or "").lower()
     if "operation not permitted" in err or "binarycookies" in err:
+        if bundle:
+            shutil.rmtree(work, ignore_errors=True)
         die(COOKIE_PERM_HELP)
     if res.returncode != 0:
+        if bundle:
+            shutil.rmtree(work, ignore_errors=True)
         not_found_instagram(auth)
-    fix_new_videos(folder, before)
+    if bundle:  # remember the download order before any conversion rewrites timestamps
+        files = sorted((n for n in os.listdir(work) if os.path.isfile(os.path.join(work, n))),
+                       key=lambda n: (os.path.getmtime(os.path.join(work, n)), n))
+    fix_new_videos(work, before)
+    if bundle:
+        if not files:
+            shutil.rmtree(work, ignore_errors=True)
+            not_found_instagram(auth)
+        final = unique_dir(folder, os.path.splitext(files[0])[0])
+        os.replace(work, final)
+        os.chmod(final, 0o755)
+        folder = final
     print(f"\nDone: saved {len(chosen)} file{'s' if len(chosen) != 1 else ''} to {folder}")
     sys.exit(0)
 
