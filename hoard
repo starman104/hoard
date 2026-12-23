@@ -1,0 +1,1541 @@
+#!/usr/bin/env python3
+"""hoard - download YouTube videos and Instagram reels from the terminal (macOS).
+
+Usage:
+    hoard '<link>'
+    hoard --login                       # ONE-TIME: opens a window - log in to Instagram there
+    hoard --login --paste               # same, but copy the login from the Network tab instead
+    hoard --logout                      # forget the saved login
+    hoard --raw [file]                  # NO login: save media from a response copied off the Network tab
+    hoard '<link>' --cookies chrome     # alternative: read cookies from a browser instead
+    hoard '<youtube link>' --audio      # YouTube only: save as .mp3 (asks for quality)
+    hoard '<insta post>'                # photo dumps: lists the items, you pick (1,3,5-7)
+    hoard --doctor                      # check your setup (Python, yt-dlp, JS runtime, ffmpeg)
+    hoard --update                      # update yt-dlp + helpers (fixes most YouTube breakage)
+    hoard --setup-shell                 # ONE-TIME: lets you paste links WITHOUT quotes (zsh)
+    hoard --self-update                 # update hoard itself from GitHub
+    hoard                               # no link given: uses the link on your clipboard
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime
+from http.cookies import BaseCookie
+from urllib.parse import parse_qs, urlparse
+
+NOT_FOUND = "Could not find the video the address directs to :("
+STATE_FILE = os.path.expanduser("~/.config/hoard/state.json")
+COOKIE_FILE = os.path.expanduser("~/.config/hoard/instagram_cookies.txt")
+
+YOUTUBE_HOSTS = {"youtube.com", "youtu.be", "music.youtube.com", "youtube-nocookie.com"}
+INSTAGRAM_HOSTS = {"instagram.com", "instagr.am"}
+
+
+# ---------------------------------------------------------------- helpers
+def die(msg, code=1):
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def pip_cmd(spec):
+    """pip command for the SAME Python that is running hoard (avoids pip3/python3 mix-ups)."""
+    return f'{sys.executable} -m pip install -U "{spec}" --break-system-packages'
+
+
+def classify(url):
+    """Return 'youtube', 'instagram' or None, based purely on the link."""
+    if "://" not in url:
+        url = "https://" + url
+    host = (urlparse(url).hostname or "").lower()
+    for prefix in ("www.", "m."):
+        if host.startswith(prefix):
+            host = host[len(prefix):]
+    if host in YOUTUBE_HOSTS:
+        return "youtube"
+    if host in INSTAGRAM_HOSTS:
+        return "instagram"
+    return None
+
+
+def load_yt_dlp():
+    try:
+        import yt_dlp  # noqa: F401
+        return yt_dlp
+    except ImportError:
+        die("hoard needs yt-dlp. Install it with:\n\n    " + pip_cmd("yt-dlp[default]") + "\n\n"
+            "(drop --break-system-packages if pip says it isn't needed)")
+
+
+def find_ffmpeg():
+    """Return a path to ffmpeg, or None if it can't be found."""
+    path = shutil.which("ffmpeg")
+    if path:
+        return path
+    try:  # fallback: imageio-ffmpeg ships a static binary
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(state):
+    try:
+        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+        with open(STATE_FILE, "w") as f:
+            json.dump(state, f)
+    except Exception:
+        pass
+
+
+IS_MAC = sys.platform == "darwin"
+IS_WIN = os.name == "nt"
+REPO = "starman104/hoard"   # install.sh / publish.sh fill this in
+RAW_URL = f"https://raw.githubusercontent.com/{REPO}/main/hoard"
+
+
+def install_hint(pkg):
+    """How to install a system tool on this OS."""
+    table = {
+        "ffmpeg": {"mac": "brew install ffmpeg", "win": "winget install Gyan.FFmpeg",
+                   "lin": "sudo apt install ffmpeg   (or your distro's package manager)"},
+        "deno": {"mac": "brew install deno", "win": "winget install DenoLand.Deno",
+                 "lin": "curl -fsSL https://deno.land/install.sh | sh"},
+        "python": {"mac": "brew install python", "win": "winget install Python.Python.3.13",
+                   "lin": "sudo apt install python3 python3-venv"},
+    }[pkg]
+    return table["mac" if IS_MAC else "win" if IS_WIN else "lin"]
+
+
+def where_word():
+    return "Finder window" if IS_MAC else "folder window"
+
+
+def _typed_folder(start):
+    """No GUI available (or it failed): ask in the terminal. Enter = the suggestion."""
+    sugg = start if start and os.path.isdir(start) else os.path.join(os.path.expanduser("~"), "Downloads")
+    try:
+        ans = input(f"Save to which folder? [{sugg}] ").strip().strip("'\"")
+    except (EOFError, KeyboardInterrupt):
+        return None
+    path = os.path.expanduser(ans) if ans else sugg
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        print(f"Can't use that folder: {path}")
+        return None
+    return path
+
+
+def choose_folder(start):
+    """Open the native folder chooser (Finder on macOS; Explorer dialog on Windows; zenity/kdialog/
+    tkinter on Linux). Falls back to typing the path. Returns a path or None if cancelled."""
+    if IS_WIN:
+        ps = ("Add-Type -AssemblyName System.Windows.Forms;"
+              "$d=New-Object System.Windows.Forms.FolderBrowserDialog;"
+              "$d.Description='hoard: where should this be saved?';"
+              "$d.ShowNewFolderButton=$true;"
+              + (f"$d.SelectedPath='{start}';" if start and os.path.isdir(start) and "'" not in start else "")
+              + "if($d.ShowDialog() -eq 'OK'){[Console]::Out.Write($d.SelectedPath)}")
+        shell = shutil.which("powershell") or shutil.which("pwsh")
+        if shell:
+            res = subprocess.run([shell, "-NoProfile", "-STA", "-Command", ps], capture_output=True, text=True)
+            return res.stdout.strip() or None
+        return _typed_folder(start)
+    if not IS_MAC:
+        start_arg = (start if start and os.path.isdir(start) else os.path.expanduser("~")).rstrip("/") + "/"
+        gui = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+        if gui and shutil.which("zenity"):
+            res = subprocess.run(["zenity", "--file-selection", "--directory", "--filename=" + start_arg,
+                                  "--title=hoard: where should this be saved?"], capture_output=True, text=True)
+            return res.stdout.strip() or None
+        if gui and shutil.which("kdialog"):
+            res = subprocess.run(["kdialog", "--getexistingdirectory", start_arg], capture_output=True, text=True)
+            return res.stdout.strip() or None
+        if gui:
+            code = ("import tkinter as t,tkinter.filedialog as f,sys;r=t.Tk();r.withdraw();"
+                    "r.attributes('-topmost',True);sys.stdout.write(f.askdirectory(initialdir=sys.argv[1],"
+                    "title='hoard: where should this be saved?') or '')")
+            res = subprocess.run([sys.executable, "-c", code, start_arg], capture_output=True, text=True)
+            if res.returncode == 0:
+                return res.stdout.strip() or None
+        return _typed_folder(start)
+    default = ""
+    if start and os.path.isdir(start):
+        safe = start.replace("\\", "\\\\").replace('"', '\\"')
+        default = f' default location POSIX file "{safe}"'
+    script = (
+        'tell application "Finder"\n'
+        "  activate\n"
+        f'  set f to choose folder with prompt "hoard: where should this be saved?"{default}\n'
+        "  return POSIX path of f\n"
+        "end tell"
+    )
+    res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+    if res.returncode != 0:
+        return None  # cancelled
+    return res.stdout.strip() or None
+
+
+# ------------------------------------------- Python / environment checks
+def _exec_under(python_path):
+    os.environ["HOARD_REEXEC"] = "1"
+    os.execv(python_path, [python_path, os.path.abspath(sys.argv[0])] + sys.argv[1:])
+
+
+def maybe_reexec():
+    """Apple's built-in Python 3.9 is too old for current yt-dlp. If a newer Python is
+    installed (e.g. Homebrew's), quietly restart hoard under it."""
+    if sys.version_info >= (3, 10) or os.environ.get("HOARD_REEXEC") or IS_WIN:
+        return
+    cands = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
+    cands += [shutil.which(f"python3.{v}") for v in (14, 13, 12, 11, 10)]
+    probe = ("import sys\n"
+             "try:\n import yt_dlp; has = 1\nexcept Exception:\n has = 0\n"
+             "print(int(sys.version_info >= (3, 10)), has)")
+    fallback = None
+    seen = {os.path.realpath(sys.executable)}
+    for p in cands:
+        if not p or not os.path.exists(p) or os.path.realpath(p) in seen:
+            continue
+        seen.add(os.path.realpath(p))
+        try:
+            out = subprocess.run([p, "-c", probe], capture_output=True, text=True, timeout=20).stdout.split()
+        except Exception:
+            continue
+        if len(out) == 2 and out[0] == "1":
+            if out[1] == "1":
+                _exec_under(p)  # newer Python that already has yt-dlp: use it
+            fallback = fallback or p
+    if fallback:
+        _exec_under(fallback)  # newer Python without yt-dlp: it will print the install command
+    print("Heads-up: hoard is running on Python " + sys.version.split()[0] + ", which\n"
+          "current yt-dlp no longer supports, so YouTube downloads may fail.\n"
+          "Fix:  " + install_hint("python") + "   - then just run hoard again.\n", file=sys.stderr)
+
+
+def js_runtimes():
+    """YouTube needs a JavaScript runtime to solve its checks: enable whichever is installed."""
+    found = {}
+    for name, exe in (("deno", "deno"), ("node", "node"), ("bun", "bun"), ("quickjs", "qjs")):
+        if shutil.which(exe):
+            found[name] = {}
+    return found or None
+
+
+def _pkg_version(pkg):
+    try:
+        import importlib.metadata as md
+        return md.version(pkg)
+    except Exception:
+        return None
+
+
+def ytdlp_age_days():
+    """yt-dlp versions are dates (2026.8.19): how many days old is the installed one?"""
+    m = re.match(r"(\d{4})\.(\d{1,2})\.(\d{1,2})", _pkg_version("yt-dlp") or "")
+    if not m:
+        return None
+    try:
+        return (datetime.now() - datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))).days
+    except ValueError:
+        return None
+
+
+def update():
+    """hoard --update: upgrade yt-dlp (+ its YouTube solver) and gallery-dl for THIS Python."""
+    print("Updating yt-dlp and gallery-dl for " + sys.executable + " ...")
+    cmd = [sys.executable, "-m", "pip", "install", "-U", "-q", "yt-dlp[default]", "gallery-dl"]
+    res = subprocess.run(cmd + ["--break-system-packages"])
+    if res.returncode != 0:  # older pip / virtualenv don't know that flag
+        res = subprocess.run(cmd)
+    if res.returncode != 0:
+        die("Update failed - the pip message above says why.")
+    print(f"\nyt-dlp {_pkg_version('yt-dlp')}   gallery-dl {_pkg_version('gallery-dl')}")
+    if not js_runtimes():
+        print("\nOne more thing: YouTube also needs a JavaScript runtime.  Run:  " + install_hint("deno"))
+    print("Done - try your link again.")
+
+
+def doctor():
+    """hoard --doctor: show what is installed and how to fix what isn't."""
+    print(f"python      {sys.version.split()[0]}   ({sys.executable})")
+    if sys.version_info < (3, 10):
+        print("            ^ too old for current yt-dlp. Fix:  " + install_hint("python") + "   (then re-run)")
+    y = _pkg_version("yt-dlp")
+    print(f"yt-dlp      {y or 'MISSING'}")
+    age = ytdlp_age_days()
+    if age is not None and age >= 45:
+        print(f"            ^ {age} days old - YouTube breaks old versions. Fix:  hoard --update")
+    e = _pkg_version("yt-dlp-ejs")
+    print(f"yt-dlp-ejs  {e or 'MISSING   (the YouTube challenge solver)'}")
+    if not y or not e:
+        print("            fix:  " + pip_cmd("yt-dlp[default]"))
+    rt = [n for n in ("deno", "node", "bun", "qjs") if shutil.which(n)]
+    print(f"JS runtime  {', '.join(rt) if rt else 'MISSING   (YouTube needs deno, node or bun)'}")
+    if not rt:
+        print("            fix:  " + install_hint("deno"))
+    g = _pkg_version("gallery-dl")
+    print(f"gallery-dl  {g or 'missing   (only needed for Instagram photos / stories)'}")
+    if not g:
+        print("            fix:  " + pip_cmd("gallery-dl"))
+    ff = find_ffmpeg()
+    print(f"ffmpeg      {ff or 'MISSING'}")
+    if not ff:
+        print("            fix:  " + install_hint("ffmpeg"))
+    w = _pkg_version("pywebview")
+    print(f"login window {w or 'not installed   (hoard --login will offer to install it)'}")
+    print(f"IG login    {'saved' if os.path.exists(COOKIE_FILE) else 'not saved   (hoard --login)'}")
+
+
+COOKIE_PERM_HELP = (
+    "hoard couldn't read your browser's cookies - macOS blocked it.\n\n"
+    "Easiest: run  hoard --login  once (copy your login from the Network tab - no permissions needed).\n\n"
+    "Or fix 1: System Settings > Privacy & Security > Full Disk Access, switch on your\n"
+    "       terminal app (Terminal / iTerm / Ghostty ...), then QUIT and reopen it.\n"
+    "Or fix 2: use a different browser you're logged into Instagram on:\n"
+    "       hoard '<link>' --cookies chrome     (or firefox, brave, edge)\n"
+    "       (Chrome may pop up a Keychain prompt - choose Allow.)"
+)
+
+
+VIDEO_EXT = {"mp4", "mov", "webm", "m4v"}
+LAST_GDL_ERR = ""
+
+
+def remember_err(stderr):
+    global LAST_GDL_ERR
+    lines = [l.strip() for l in (stderr or "").splitlines() if l.strip()]
+    LAST_GDL_ERR = lines[-1] if lines else ""
+
+
+def clean_text(s):
+    s = re.sub(r"\x1b\[[0-9;]*m", "", str(s)).strip()
+    s = re.sub(r"^ERROR:\s*", "", s)
+    return " ".join(s.split())
+
+
+class QuietLogger:
+    """Keep yt-dlp's chatter off the screen, but remember its warnings/errors so hoard can
+    show the real reason when something fails."""
+    def __init__(self):
+        self.notes = []
+
+    def debug(self, msg): pass
+    def info(self, msg): pass
+
+    def warning(self, msg):
+        self.notes.append(clean_text(msg))
+
+    def error(self, msg):
+        self.notes.append(clean_text(msg))
+
+
+LOGGER = QuietLogger()
+
+
+def youtube_hint(text):
+    m = text.lower()
+    if any(k in m for k in ("javascript runtime", "js runtime", "challenge", "signature",
+                            "only images are available", "ejs", "requested format is not available")):
+        return ("YouTube now needs a JavaScript runtime plus yt-dlp's solver. Fix:\n"
+                "    " + install_hint("deno") + "\n"
+                "    hoard --update\n"
+                "  then check everything with:  hoard --doctor")
+    if "sign in" in m or "not a bot" in m:
+        return ("YouTube wants proof you're not a bot. Try your logged-in browser:\n"
+                "    hoard '<link>' --cookies chrome")
+    if "ssl" in m or "certificate" in m:
+        return "A TLS/certificate problem - often an old Python. Run  hoard --doctor"
+    return ("Run  hoard --update  (YouTube changes often and old yt-dlp versions stop working),\n"
+            "      then  hoard --doctor  to check the rest of your setup.")
+
+
+def report_failure(err, kind):
+    """Print the not-found line PLUS the real reason, then exit."""
+    print("\n" + NOT_FOUND, file=sys.stderr)
+    detail = clean_text(err)[:300]
+    if detail:
+        print(f"(details: {detail})", file=sys.stderr)
+    notes = [n for n in LOGGER.notes if n and n not in detail][-2:]
+    for n in notes:
+        print(f"(yt-dlp also said: {n[:300]})", file=sys.stderr)
+    if kind == "youtube":
+        age = ytdlp_age_days()
+        if age is not None and age >= 45:
+            print(f"Hint: your yt-dlp is {age} days old - that is the most likely cause.\n"
+                  "      Run:  hoard --update   then try again.", file=sys.stderr)
+        else:
+            print("Hint: " + youtube_hint(" ".join([detail] + notes)), file=sys.stderr)
+    sys.exit(1)
+
+
+# ------------------------------------------------------------ saved login
+LOGIN_STEPS = """\
+How to grab your Instagram login (takes 30 seconds, only needed once):
+
+  1. In your browser, open instagram.com while logged in.
+       Chrome:  View > Developer > Developer Tools  (or Cmd+Option+I)
+       Safari:  Settings > Advanced > tick "Show features for web developers",
+                then Develop > Show Web Inspector  (or Cmd+Option+I)
+  2. Open the Network tab and reload the page (Cmd+R).
+  3. Click the FIRST request in the list (the one named  www.instagram.com  or  /).
+  4. Right-click it > Copy > Copy as cURL.
+       (Or open Headers > Request Headers and copy just the  cookie  value.)
+"""
+
+
+def extract_cookie_string(text):
+    """Pull the cookie string out of whatever was pasted: a whole 'Copy as cURL' command,
+    a 'cookie: ...' header line, or a bare 'a=b; c=d' string."""
+    text = text.replace("\\\n", " ")  # curl line continuations
+    m = re.search(r"""(?<![\w-])(?:-b|--cookie)\s+(\$?)(['"])(.*?)\2""", text, re.S)
+    if not m:
+        m = re.search(r"""(?<![\w-])-H\s+(\$?)(['"])\s*cookie\s*:\s*(.*?)\2""", text, re.S | re.I)
+    if m:
+        val = m.group(3)
+        if m.group(1):  # bash $'...' quoting
+            val = val.replace("\\\\", "\\").replace("\\'", "'")
+        return val
+    m = re.search(r"^\s*cookie\s*:\s*(.+)$", text, re.I | re.M)
+    if m:
+        return m.group(1).strip()
+    return text.strip()
+
+
+def parse_cookie_pairs(s):
+    jar = {}
+    for part in s.split(";"):
+        part = part.strip()
+        if "=" not in part:
+            continue
+        name, _, value = part.partition("=")
+        name, value = name.strip(), value.strip()
+        if not name or any(c.isspace() for c in name) or any(c in value for c in "\t\r\n"):
+            continue
+        jar[name] = value
+    return jar
+
+
+def parse_login(text):
+    """Return {name: value} if the text holds an Instagram login (has a sessionid), else None."""
+    jar = parse_cookie_pairs(extract_cookie_string(text))
+    sid = jar.get("sessionid", "").strip('"')
+    return jar if sid else None
+
+
+def write_cookie_file(jar):
+    os.makedirs(os.path.dirname(COOKIE_FILE), mode=0o700, exist_ok=True)
+    expiry = int(time.time()) + 365 * 24 * 3600
+    lines = ["# Netscape HTTP Cookie File",
+             "# Written by `hoard --login`. This is your Instagram login - treat it like a password.",
+             ""]
+    for name, value in jar.items():
+        lines.append("\t".join([".instagram.com", "TRUE", "/", "TRUE", str(expiry), name, value]))
+    fd = os.open(COOKIE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(COOKIE_FILE, 0o600)
+
+
+def _clip_read_cmd():
+    if IS_MAC and shutil.which("pbpaste"):
+        return ["pbpaste"]
+    if IS_WIN:
+        sh = shutil.which("powershell") or shutil.which("pwsh")
+        return [sh, "-NoProfile", "-Command", "Get-Clipboard -Raw"] if sh else None
+    for cmd in (["wl-paste", "--no-newline"], ["xclip", "-o", "-selection", "clipboard"], ["xsel", "-b", "-o"]):
+        if shutil.which(cmd[0]):
+            return cmd
+    return None
+
+
+def have_clipboard():
+    return _clip_read_cmd() is not None
+
+
+def read_clipboard():
+    cmd = _clip_read_cmd()
+    if not cmd:
+        return ""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=8).stdout
+    except Exception:
+        return ""
+
+
+def clear_clipboard():
+    try:
+        if IS_MAC and shutil.which("pbcopy"):
+            subprocess.run(["pbcopy"], input="", text=True, timeout=5)
+        elif IS_WIN:
+            sh = shutil.which("powershell") or shutil.which("pwsh")
+            if sh:
+                subprocess.run([sh, "-NoProfile", "-Command", "Set-Clipboard -Value ' '"], timeout=8)
+        elif shutil.which("wl-copy"):
+            subprocess.run(["wl-copy", "--clear"], timeout=5)
+        elif shutil.which("xclip"):
+            subprocess.run(["xclip", "-selection", "clipboard", "-i", "/dev/null"], timeout=5)
+        elif shutil.which("xsel"):
+            subprocess.run(["xsel", "-b", "-c"], timeout=5)
+    except Exception:
+        pass
+
+
+LOGIN_URL = "https://www.instagram.com/accounts/login/"
+
+
+def _cookies_to_jar(cookies):
+    """Instagram cookies (name -> value) out of whatever the login window hands back.
+    Cookies of any other site are ignored."""
+    jar = {}
+    for c in cookies or []:
+        pairs = []
+        if isinstance(c, dict) and not isinstance(c, BaseCookie):  # {"name":..,"value":..,"domain":..}
+            pairs.append((c.get("name"), c.get("value"), c.get("domain") or ""))
+        elif hasattr(c, "items"):  # http.cookies.SimpleCookie: name -> Morsel
+            for name, m in c.items():
+                try:
+                    domain = m["domain"] or ""
+                except Exception:
+                    domain = ""
+                pairs.append((name, getattr(m, "value", m), domain))
+        for name, value, domain in pairs:
+            if not isinstance(name, str) or not isinstance(value, str) or not name:
+                continue
+            if domain and not domain.lstrip(".").lower().endswith("instagram.com"):
+                continue
+            if any(ch.isspace() for ch in name) or any(ch in value for ch in "\t\r\n"):
+                continue
+            jar[name] = value
+    return jar
+
+
+def install_webview():
+    """The login window uses the OS's own web engine through the small 'pywebview' package."""
+    print("The login window needs a small helper package (pywebview). It uses your system's built-in")
+    print("web engine - no browser gets downloaded.")
+    try:
+        ans = input("Install it now? [Y/n] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+    if ans in ("n", "no"):
+        return None
+    cmd = [sys.executable, "-m", "pip", "install", "-U", "-q", "pywebview"]
+    res = subprocess.run(cmd + ["--break-system-packages"])
+    if res.returncode != 0:  # older pip / virtualenv don't know that flag
+        res = subprocess.run(cmd)
+    if res.returncode != 0:
+        print("Couldn't install it - the pip message above says why.")
+        return None
+    import importlib
+    importlib.invalidate_caches()
+    try:
+        import webview
+        return webview
+    except Exception as e:
+        print(f"Installed, but it won't load here ({clean_text(e)[:100]}).")
+        return None
+
+
+def login_window():
+    """Open a window on Instagram's own login page and wait for the login to complete.
+    Returns (jar, why): why is 'ok', 'cancelled' (window closed first) or 'unavailable'."""
+    try:
+        import webview
+    except ImportError:
+        webview = install_webview()
+        if webview is None:
+            return None, "unavailable"
+    print("Opening a login window - log in to Instagram there (2-step login works too).")
+    print("It closes by itself once you're in. hoard never sees your password: it only picks up")
+    print("the session cookie afterwards, and the window is private (it keeps nothing).")
+    window = webview.create_window("hoard - log in to Instagram", LOGIN_URL, width=480, height=800)
+    found, done = {}, [False]
+
+    def watch():
+        deadline = time.time() + 900
+        while not done[0] and time.time() < deadline:
+            time.sleep(1.5)
+            try:
+                jar = _cookies_to_jar(window.get_cookies())
+            except Exception:
+                continue  # window not ready, or closing
+            if jar.get("sessionid", "").strip('"'):
+                time.sleep(2)  # let the rest of the cookies land
+                try:
+                    jar = _cookies_to_jar(window.get_cookies()) or jar
+                except Exception:
+                    pass
+                found.update(jar)
+                try:
+                    window.destroy()
+                except Exception:
+                    pass
+                return
+
+    try:
+        webview.start(watch, private_mode=True)
+    except Exception as e:
+        print(f"Couldn't open the window ({clean_text(e)[:100]}).")
+        return None, "unavailable"
+    finally:
+        done[0] = True
+    return (found, "ok") if found.get("sessionid") else (None, "cancelled")
+
+
+def _login_from_clipboard():
+    jar = parse_login(read_clipboard())  # maybe they already copied it
+    if not jar:
+        print(LOGIN_STEPS)
+        while not jar:
+            try:
+                ans = input("Press Enter once it's copied (q to quit) ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                sys.exit(130)
+            if ans in ("q", "quit", "exit"):
+                sys.exit(0)
+            text = read_clipboard()
+            if not text and not have_clipboard():
+                text = input("Paste it here: ")
+            jar = parse_login(text)
+            if not jar:
+                print("\nI couldn't find a login in your clipboard (no 'sessionid' cookie).\n"
+                      "Make sure you're logged in, copy again from a request to instagram.com, and retry.\n")
+    return jar
+
+
+def _save_login(jar, from_clipboard):
+    write_cookie_file(jar)
+    main_names = [n for n in ("sessionid", "csrftoken", "ds_user_id") if n in jar]
+    extra = len(jar) - len(main_names)
+    print(f"\nSaved your Instagram login (cookies: {', '.join(main_names)}"
+          f"{' + ' + str(extra) + ' more' if extra else ''}).")
+    print(f"  stored only on this Mac: {COOKIE_FILE}")
+    print("  readable only by your user account (permissions 600); nothing was sent anywhere.")
+    if from_clipboard:
+        clear_clipboard()
+        print("  clipboard cleared.")
+    print("hoard will now use it automatically for Instagram links.")
+    print("If downloads stop working someday, just run  hoard --login  again.  (hoard --logout deletes it)")
+
+
+def login(paste=False):
+    jar, from_clipboard = None, False
+    if not paste:
+        jar, why = login_window()
+        if not jar and why == "cancelled":
+            print("\nThe window was closed before logging in - nothing saved.\n"
+                  "(Prefer the copy-from-Network-tab way?  hoard --login --paste)")
+            return
+        if not jar:
+            print("\nNo problem - using the copy-from-Network-tab way instead.\n")
+    if not jar:
+        jar, from_clipboard = _login_from_clipboard(), True
+    _save_login(jar, from_clipboard)
+
+
+def logout():
+    if os.path.exists(COOKIE_FILE):
+        os.remove(COOKIE_FILE)
+        print("Removed your saved Instagram login.")
+    else:
+        print("No saved Instagram login.")
+
+
+def pick_auth(args, kind):
+    """Which login to use: --cookies BROWSER wins, else the saved login for Instagram links."""
+    if args.cookies:
+        return {"browser": args.cookies.lower()}
+    if kind == "instagram" and os.path.exists(COOKIE_FILE):
+        return {"file": COOKIE_FILE}
+    return None
+
+
+# ------------------------------------------------- raw Network-tab responses
+RAW_STEPS = """\
+How to save a story / post / highlight straight from the Network tab (no login needed):
+
+  1. Open it in your browser while logged in (e.g. view the story) with DevTools open
+     (Cmd+Option+I) on the Network tab. Reload (Cmd+R) if the list is empty.
+  2. Find the request that carries the media. Tip: DevTools' Search panel (Cmd+Option+F)
+     searches response bodies - look for  video_resources  (stories),  video_versions
+     (reels / API) or  display_url  (photo posts). It is usually named  graphql/query.
+  3. Chrome: right-click that request > Copy > Copy response.
+     Safari: select it > Response tab > click in the text > Cmd+A > Cmd+C.
+"""
+
+UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
+      "(KHTML, like Gecko) Version/18.0 Safari/605.1.15")
+MEDIA_TRIGGERS = ("video_resources", "video_versions", "video_url",
+                  "display_resources", "image_versions2", "display_url")
+
+
+def load_json_docs(text):
+    """Every JSON document in the text (handles 'for (;;);' prefixes and concatenated docs)."""
+    dec = json.JSONDecoder()
+    docs, i, fails = [], 0, 0
+    start = re.compile(r"[\[{]")
+    while True:
+        m = start.search(text, i)
+        if not m:
+            break
+        try:
+            obj, end = dec.raw_decode(text, m.start())
+        except ValueError:
+            fails += 1
+            if fails > 20:  # truncated paste: don't grind forever
+                break
+            i = m.start() + 1
+            continue
+        docs.append(obj)
+        i = end
+    return docs
+
+
+def _best(cands, url_key, w_key, h_key):
+    best = None
+    for c in cands if isinstance(cands, list) else []:
+        if isinstance(c, dict) and isinstance(c.get(url_key), str) and c[url_key]:
+            w = c.get(w_key) or 0
+            if best is None or w > best[1]:
+                best = (c[url_key], w, c.get(h_key) or 0)
+    return best
+
+
+def _children(d):
+    kids = []
+    sc = d.get("edge_sidecar_to_children")
+    if isinstance(sc, dict):
+        kids += [e.get("node") for e in sc.get("edges") or [] if isinstance(e, dict)]
+    if isinstance(d.get("carousel_media"), list):
+        kids += d["carousel_media"]
+    return [k for k in kids if isinstance(k, dict)]
+
+
+def _media_of(d):
+    """If dict d is one photo/video, return (kind, url, w, h, duration); else None."""
+    dims = d.get("dimensions") if isinstance(d.get("dimensions"), dict) else {}
+    v = (_best(d.get("video_resources"), "src", "config_width", "config_height")
+         or _best(d.get("video_versions"), "url", "width", "height"))
+    if not v and isinstance(d.get("video_url"), str) and d["video_url"]:
+        v = (d["video_url"], dims.get("width") or 0, dims.get("height") or 0)
+    if v:
+        dur = d.get("video_duration")
+        return ("video", v[0], v[1], v[2], dur if isinstance(dur, (int, float)) else None)
+    if d.get("is_video") is True or d.get("media_type") == 2:
+        return "novideo"  # a video, but this response has no link to it
+    p = (_best(d.get("display_resources"), "src", "config_width", "config_height")
+         or _best((d.get("image_versions2") or {}).get("candidates")
+                  if isinstance(d.get("image_versions2"), dict) else None, "url", "width", "height"))
+    if not p and isinstance(d.get("display_url"), str) and d["display_url"]:
+        p = (d["display_url"], dims.get("width") or 0, dims.get("height") or 0)
+    return ("photo", p[0], p[1], p[2], None) if p else None
+
+
+def collect_media(docs):
+    """Walk any Instagram JSON and return ([items], skipped_videos). Understands stories,
+    highlights, posts, carousels and reels, in both the web GraphQL and the API shapes."""
+    items, seen, skipped = [], set(), [0]
+
+    def walk(o, user, ts):
+        if isinstance(o, list):
+            for x in o:
+                walk(x, user, ts)
+            return
+        if not isinstance(o, dict):
+            return
+        for key in ("owner", "user"):
+            u = o.get(key)
+            if isinstance(u, dict) and isinstance(u.get("username"), str) and u["username"]:
+                user = u["username"]
+                break
+        t = o.get("taken_at_timestamp") or o.get("taken_at")
+        if isinstance(t, (int, float)) and t > 1e9:
+            ts = int(t / 1000 if t > 1e12 else t)
+        kids = _children(o)
+        if kids:  # carousel: the children are the items (the parent just repeats the first)
+            for k in kids:
+                walk(k, user, ts)
+            return
+        if any(k in o for k in MEDIA_TRIGGERS):
+            m = _media_of(o)
+            if m == "novideo":
+                skipped[0] += 1
+            elif m:
+                kind, url, w, h, dur = m
+                key = urlparse(url).path
+                if key not in seen:
+                    seen.add(key)
+                    ident = str(o.get("id") or o.get("pk") or o.get("code") or o.get("shortcode") or "")
+                    items.append({"kind": kind, "url": url, "w": w, "h": h, "dur": dur,
+                                  "user": user, "ts": ts, "id": ident})
+            return
+        for v in o.values():
+            if isinstance(v, (dict, list)):
+                walk(v, user, ts)
+
+    for d in docs:
+        walk(d, None, None)
+    return items, skipped[0]
+
+
+def item_label(it):
+    bits = [it["kind"]]
+    if it["w"] and it["h"]:
+        bits.append(f"{it['w']}x{it['h']}")
+    if it["dur"]:
+        bits.append(f"{it['dur']:.0f}s")
+    if it["user"]:
+        bits.append("@" + it["user"])
+    if it["ts"]:
+        bits.append(datetime.fromtimestamp(it["ts"]).strftime("%d %b %H:%M"))
+    return "  ".join(bits)
+
+
+def item_filename(it):
+    ext = os.path.splitext(urlparse(it["url"]).path)[1].lower()
+    if ext not in (".mp4", ".mov", ".jpg", ".jpeg", ".png", ".webp", ".heic"):
+        ext = ".mp4" if it["kind"] == "video" else ".jpg"
+    user = re.sub(r"[^\w.-]", "", it["user"] or "") or "instagram"
+    stamp = datetime.fromtimestamp(it["ts"]).strftime("%Y%m%d-%H%M%S") if it["ts"] else "media"
+    tail = re.sub(r"\W", "", it["id"])[-6:]
+    return f"{user}_{stamp}{('_' + tail) if tail else ''}{ext}"
+
+
+def url_expired(url):
+    """Instagram CDN links carry their expiry as hex in the 'oe' parameter."""
+    try:
+        oe = parse_qs(urlparse(url).query).get("oe", [None])[0]
+        return oe is not None and int(oe, 16) < time.time()
+    except Exception:
+        return False
+
+
+def fetch_to_file(url, dest):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://www.instagram.com/"})
+    tmp = dest + ".part"
+    with urllib.request.urlopen(req, timeout=30) as r, open(tmp, "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            chunk = r.read(1 << 16)
+            if not chunk:
+                break
+            f.write(chunk)
+            done += len(chunk)
+            if total:
+                print(f"\r    {done * 100 // total:3d}%", end="", flush=True)
+    os.replace(tmp, dest)
+    print("\r    done  ")
+    return done
+
+
+def raw_flow(src):
+    """hoard --raw [file]: media from a response copied off the browser's Network tab."""
+    from_clip = src == "CLIPBOARD"
+    if not from_clip:
+        if src.lower().startswith(("http://", "https://")):
+            die("--raw takes a saved response file (or nothing, to read your clipboard) - not a link.\n"
+                "Copy the response from the Network tab first, then just run:  hoard --raw")
+        path = os.path.expanduser(src)
+        if not os.path.isfile(path):
+            die(f"No file at {src}")
+        with open(path, encoding="utf-8", errors="replace") as f:
+            items, skipped = collect_media(load_json_docs(f.read()))
+    else:
+        items, skipped = collect_media(load_json_docs(read_clipboard()))
+        if not items:
+            print(RAW_STEPS)
+        while not items:
+            if skipped:
+                print(f"Found {skipped} video(s), but this response has no link to them.\n"
+                      "Copy a different request (search for video_resources / video_versions).\n")
+            try:
+                ans = input("Press Enter once it's copied (q to quit) ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                sys.exit(130)
+            if ans in ("q", "quit", "exit"):
+                sys.exit(0)
+            items, skipped = collect_media(load_json_docs(read_clipboard()))
+            if not items and not skipped:
+                print("\nI couldn't find any photos or videos in your clipboard.\n"
+                      "Make sure you copied the Response (not the Headers) of the right request.\n")
+    if not items:
+        die("Couldn't find any photos or videos in that response.")
+    if skipped:
+        print(f"(skipping {skipped} video(s) that have no link in this response)")
+
+    labels = [item_label(it) for it in items]
+    if len(items) == 1:
+        chosen = [1]
+        print(f"\nFound 1 item: {labels[0]}")
+    else:
+        v = sum(1 for it in items if it["kind"] == "video")
+        p = len(items) - v
+        parts = ([f"{p} photo{'s' if p != 1 else ''}"] if p else []) + ([f"{v} video{'s' if v != 1 else ''}"] if v else [])
+        chosen = ask_items([it["kind"] for it in items], labels,
+                           f"\nFound {len(items)} items ({', '.join(parts)}).\n")
+
+    state = load_state()
+    print("\nPick a folder in the " + where_word() + "...")
+    folder = choose_folder(state.get("last_folder"))
+    if not folder:
+        die("Cancelled - nothing downloaded.", 0)
+    state["last_folder"] = folder
+    save_state(state)
+
+    saved = expired = failed = 0
+    print(f"\nSaving {len(chosen)} item{'s' if len(chosen) != 1 else ''} to {folder}")
+    for n, idx in enumerate(chosen, 1):
+        it = items[idx - 1]
+        name = item_filename(it)
+        dest = os.path.join(folder, name)
+        print(f"  [{n}/{len(chosen)}] {name}")
+        if os.path.exists(dest):
+            print("    already there, skipping")
+            continue
+        if url_expired(it["url"]):
+            expired += 1
+            print("    link expired")
+            continue
+        try:
+            fetch_to_file(it["url"], dest)
+            saved += 1
+            if it["kind"] == "video":
+                fix_video_file(dest)
+        except Exception as e:
+            failed += 1
+            print(f"\r    failed ({str(e)[:60]})")
+    if expired or failed:
+        print("\nSome links no longer work. Instagram's media links expire after a while -\n"
+              "open the story/post again, copy a fresh response, and run  hoard --raw  right away.")
+    print(f"\nDone: saved {saved} of {len(chosen)} to {folder}")
+
+
+# ------------------------------------- make videos play in QuickTime
+QT_AUDIO_OK = {"aac", "mp3", "alac", "ac3", "eac3", "mp2"}
+_FFMPEG_TIP = [False]
+
+
+def probe_streams(path, ffmpeg):
+    """First video / audio stream of a file, read from `ffmpeg -i` (works without ffprobe)."""
+    res = subprocess.run([ffmpeg, "-hide_banner", "-i", path], capture_output=True, text=True)
+    text = res.stderr or ""
+    info = {"v": None, "pix": None, "tag": None, "a": None}
+    v = re.search(r"Stream #[^\n]*?Video: (\w+)([^\n]*)", text)
+    a = re.search(r"Stream #[^\n]*?Audio: (\w+)", text)
+    if v:
+        info["v"] = v.group(1).lower()
+        rest = v.group(2)
+        m = re.search(r"\b(yuvj?4\d\dp\w*|nv12|p010\w*|gbr\w*|rgb\w*|gray\w*|pal8)\b", rest)
+        info["pix"] = m.group(1) if m else None
+        m = re.search(r"\((hvc1|hev1|avc1|avc3|vp09|av01)\b", rest)
+        info["tag"] = m.group(1) if m else None
+    if a:
+        info["a"] = a.group(1).lower()
+    return info
+
+
+def qt_actions(info):
+    """What QuickTime needs for this file: (video_action, audio_action) or None if unreadable.
+    video: copy | hvc1 (re-tag HEVC) | x264 (re-encode);  audio: copy | aac (re-encode)."""
+    v, pix, tag, a = info["v"], info["pix"], info["tag"], info["a"]
+    if v is None:
+        return None
+    if v == "h264" and pix in ("yuv420p", "yuvj420p"):
+        vact = "copy"
+    elif v == "hevc" and pix in ("yuv420p", "yuv420p10le"):
+        vact = "copy" if tag == "hvc1" else "hvc1"
+    else:
+        vact = "x264"
+    aact = "copy" if a is None or a in QT_AUDIO_OK else "aac"
+    return vact, aact
+
+
+def fix_video_file(path):
+    """Instagram sometimes serves VP9/AV1/odd H.264 inside .mp4 - browsers play it, QuickTime
+    shows only audio. Re-encode such files to H.264 + AAC in place. Returns the final path."""
+    if os.path.splitext(path)[1].lower() not in (".mp4", ".mov", ".m4v", ".webm") or not os.path.isfile(path):
+        return path
+    ff = find_ffmpeg()
+    if not ff:
+        if not _FFMPEG_TIP[0]:
+            _FFMPEG_TIP[0] = True
+            print("  (tip: install ffmpeg -  " + install_hint("ffmpeg") + "  - and hoard will make Instagram videos play in QuickTime/any player)")
+        return path
+    info = probe_streams(path, ff)
+    acts = qt_actions(info)
+    if not acts or acts == ("copy", "copy"):
+        return path
+    vact, aact = acts
+    final = os.path.splitext(path)[0] + ".mp4"
+    tmp = os.path.splitext(path)[0] + ".hoard-tmp.mp4"
+    what = ((f"{info['v']} -> h264" if info["v"] != "h264" else f"h264 {info['pix']} -> yuv420p") if vact == "x264" else "re-tagging" if vact == "hvc1" else "") + \
+           (", " if vact != "copy" and aact != "copy" else "") + \
+           (f"{info['a']} -> aac" if aact == "aac" else "")
+    print(f"  making it QuickTime-friendly ({what})...")
+
+    def build(vcodec_args):
+        cmd = [ff, "-y", "-loglevel", "error", "-i", path, "-map", "0:v:0", "-map", "0:a:0?"]
+        cmd += vcodec_args
+        cmd += ["-c:a", "copy"] if aact == "copy" else ["-c:a", "aac", "-b:a", "192k"]
+        return cmd + ["-movflags", "+faststart", tmp]
+
+    even = ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]
+    if vact == "copy":
+        tries = [["-c:v", "copy"]]
+    elif vact == "hvc1":
+        tries = [["-c:v", "copy", "-tag:v", "hvc1"]]
+    else:
+        tries = [even + ["-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p"],
+                 even + ["-c:v", "h264_videotoolbox", "-b:v", "8M", "-pix_fmt", "yuv420p"]]
+    for vargs in tries:
+        res = subprocess.run(build(vargs), capture_output=True, text=True)
+        if res.returncode == 0 and os.path.isfile(tmp) and os.path.getsize(tmp) > 0:
+            os.replace(tmp, final)
+            if os.path.abspath(path) != os.path.abspath(final) and os.path.exists(path):
+                os.remove(path)
+            return final
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    print("  (couldn't convert it - kept the original; it may only play in a browser / VLC)")
+    return path
+
+
+def snapshot_dir(folder):
+    snap = {}
+    try:
+        for n in os.listdir(folder):
+            p = os.path.join(folder, n)
+            if os.path.isfile(p):
+                snap[n] = os.path.getmtime(p)
+    except OSError:
+        pass
+    return snap
+
+
+def fix_new_videos(folder, before):
+    """Fix every video that appeared (or changed) in folder since the `before` snapshot."""
+    after = snapshot_dir(folder)
+    new = sorted(n for n, m in after.items() if n not in before or m > before[n] + 0.001)
+    vids = [n for n in new if os.path.splitext(n)[1].lower() in (".mp4", ".mov", ".m4v", ".webm")]
+    for n in vids:
+        print(f"  checking {n}")
+        fix_video_file(os.path.join(folder, n))
+
+
+# ------------------------------------------------ zsh: paste links without quotes
+ZSH_LINE = "alias hoard='noglob hoard'"
+
+
+def setup_shell():
+    """In zsh, an unquoted link containing ? is treated as a wildcard and fails.
+    `noglob` turns that off for hoard."""
+    if IS_WIN or "zsh" not in os.environ.get("SHELL", "zsh" if IS_MAC else ""):
+        print("Nothing to set up - this shell lets you paste links without quotes already.\n"
+              "(If a link contains  &  put it in quotes, or just copy it and run  hoard  with no link.)")
+        return
+    rc = os.path.expanduser("~/.zshrc")
+    try:
+        with open(rc) as f:
+            existing = f.read()
+    except OSError:
+        existing = ""
+    if ZSH_LINE in existing:
+        print("Already set up.")
+    else:
+        with open(rc, "a") as f:
+            f.write(("\n" if existing and not existing.endswith("\n") else "") +
+                    "\n# hoard: paste links without quotes\n" + ZSH_LINE + "\n")
+        print(f"Added to {rc}:  {ZSH_LINE}")
+    print("\nOpen a NEW Terminal tab (or run:  source ~/.zshrc )  - then this just works:")
+    print("    hoard https://youtu.be/abc123?si=xyz")
+    print("\nOne catch: a link containing  &  still needs quotes (the shell treats & as 'run in background').")
+    print("Easier: copy the link and just type  hoard  - it uses the link on your clipboard.")
+
+
+# ------------------------------------------------- Instagram via gallery-dl
+def is_post_or_story(url):
+    """Instagram /p/, /tv/ and /stories/ links can hold several photos/videos."""
+    if "://" not in url:
+        url = "https://" + url
+    segs = [s for s in urlparse(url).path.split("/") if s]
+    return any(s in ("p", "tv", "stories") for s in segs[:3])
+
+
+def gdl_cmd(auth, *extra):
+    cmd = [sys.executable, "-m", "gallery_dl", *extra]
+    if auth and auth.get("file"):
+        cmd += ["--cookies", auth["file"]]
+    elif auth:
+        cmd += ["--cookies-from-browser", auth["browser"]]
+    return cmd
+
+
+def gdl_list(url, auth):
+    """Ask gallery-dl what is in the post WITHOUT downloading. Returns a list of
+    'photo'/'video' (one per item, in order), or None if it couldn't tell."""
+    res = subprocess.run(gdl_cmd(auth, "-j", url), capture_output=True, text=True)
+    remember_err(res.stderr)
+    err = (res.stderr or "").lower()
+    if "operation not permitted" in err or "binarycookies" in err:
+        die(COOKIE_PERM_HELP)
+    try:
+        data = json.loads(res.stdout)
+    except Exception:
+        return None
+    kinds = []
+    for e in data:
+        if isinstance(e, list) and len(e) >= 3 and e[0] == 3:  # 3 = a downloadable file
+            meta = e[2] if isinstance(e[2], dict) else {}
+            ext = str(meta.get("extension") or "").lower()
+            kinds.append("video" if ext in VIDEO_EXT else "photo")
+    return kinds
+
+
+def parse_selection(raw, n):
+    """'1,3,5-7' -> [1, 3, 5, 6, 7]. Blank / 'all' -> everything. None if invalid."""
+    raw = raw.strip().lower().replace(" ", "")
+    if raw in ("", "all", "a", "*"):
+        return list(range(1, n + 1))
+    picked = set()
+    for part in raw.split(","):
+        if not part:
+            continue
+        if "-" in part:
+            a, _, b = part.partition("-")
+            if not (a.isdigit() and b.isdigit()):
+                return None
+            a, b = int(a), int(b)
+            if a > b:
+                a, b = b, a
+            nums = range(a, b + 1)
+        elif part.isdigit():
+            nums = [int(part)]
+        else:
+            return None
+        for i in nums:
+            if i < 1 or i > n:
+                return None
+            picked.add(i)
+    return sorted(picked) or None
+
+
+def ask_items(kinds, labels=None, header=None):
+    n = len(kinds)
+    photos = kinds.count("photo")
+    videos = n - photos
+    parts = []
+    if photos:
+        parts.append(f"{photos} photo{'s' if photos != 1 else ''}")
+    if videos:
+        parts.append(f"{videos} video{'s' if videos != 1 else ''}")
+    print(header or f"\nThis post has {n} items ({', '.join(parts)}).\n")
+    for i, k in enumerate(kinds, 1):
+        print(f"  {i}. {labels[i - 1] if labels else k}")
+    print("\nWhich ones do you want? e.g. 1,3,5-7   (Enter = all)")
+    while True:
+        try:
+            raw = input("\n> ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            sys.exit(130)
+        picked = parse_selection(raw, n)
+        if picked:
+            return picked
+        print(f"Type numbers from 1 to {n}, like 2 or 1,4 or 3-6 (or press Enter for all).")
+
+
+def not_found_instagram(auth):
+    print(NOT_FOUND, file=sys.stderr)
+    if LAST_GDL_ERR:
+        print(f"(details: {LAST_GDL_ERR})", file=sys.stderr)
+    if not auth:
+        print("Hint: Instagram hides most photo posts and stories from logged-out visitors.\n"
+              "      Save your login once with:  hoard --login\n"
+              "      or skip logins: copy the response from the Network tab and run  hoard --raw",
+              file=sys.stderr)
+    elif auth.get("file"):
+        print("Hint: your saved Instagram login may have expired (or your account can't see this post).\n"
+              "      Refresh it with:  hoard --login", file=sys.stderr)
+    else:
+        print(f"Hint: make sure you're logged into Instagram in {auth['browser']}, and that the "
+              "account can see this post.", file=sys.stderr)
+    sys.exit(1)
+
+
+def gallery_dl_flow(url, auth, soft):
+    """Photos, carousels, stories (and video posts): list items, let the user pick, download.
+    soft=True: return quietly if this can't handle the link (caller carries on).
+    Returns 'missing' / 'empty' when it returns; otherwise it exits."""
+    try:
+        import gallery_dl  # noqa: F401
+    except ImportError:
+        if soft:
+            return "missing"
+        die(NOT_FOUND + "\n\nIf this link is a photo or a story, install the helper for those:\n\n"
+            "    " + pip_cmd("gallery-dl") + "\n")
+    print("Checking the post...")
+    kinds = gdl_list(url, auth)
+    if not kinds:
+        if soft:
+            return "empty"
+        not_found_instagram(auth)
+
+    chosen = [1] if len(kinds) == 1 else ask_items(kinds)
+
+    state = load_state()
+    print("\nPick a folder in the " + where_word() + "...")
+    folder = choose_folder(state.get("last_folder"))
+    if not folder:
+        die("Cancelled - nothing downloaded.", 0)
+    state["last_folder"] = folder
+    save_state(state)
+
+    extra = ["-D", folder]
+    if len(chosen) != len(kinds):
+        extra += ["--range", ",".join(map(str, chosen))]
+    print(f"\nDownloading {len(chosen)} item{'s' if len(chosen) != 1 else ''} to {folder}")
+    before = snapshot_dir(folder)
+    res = subprocess.run(gdl_cmd(auth, *extra, url), capture_output=True, text=True)
+    remember_err(res.stderr)
+    err = (res.stderr or "").lower()
+    if "operation not permitted" in err or "binarycookies" in err:
+        die(COOKIE_PERM_HELP)
+    if res.returncode != 0:
+        not_found_instagram(auth)
+    fix_new_videos(folder, before)
+    print(f"\nDone: saved {len(chosen)} file{'s' if len(chosen) != 1 else ''} to {folder}")
+    sys.exit(0)
+
+
+# ------------------------------------------------------------ prompts / UI
+def ask_quality(heights):
+    """heights: sorted ascending list of ints. Returns the chosen height."""
+    print("\nChoose quality (type number)\n")
+    for i, h in enumerate(heights, 1):
+        print(f"  {i}. {h}p")
+    default = len(heights)
+    while True:
+        try:
+            raw = input(f"\n> [Enter = {default}, {heights[-1]}p] ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            sys.exit(130)
+        if raw == "":
+            return heights[-1]
+        if raw.isdigit() and 1 <= int(raw) <= len(heights):
+            return heights[int(raw) - 1]
+        print(f"Please type a number from 1 to {len(heights)}.")
+
+
+def ask_audio_quality(abrs):
+    """abrs: sorted ascending list of bitrates in kbps. Returns the chosen one."""
+    print("\nChoose audio quality (type number)\n")
+    for i, a in enumerate(abrs, 1):
+        print(f"  {i}. {a} kbps")
+    default = len(abrs)
+    while True:
+        try:
+            raw = input(f"\n> [Enter = {default}, {abrs[-1]} kbps] ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            sys.exit(130)
+        if raw == "":
+            return abrs[-1]
+        if raw.isdigit() and 1 <= int(raw) <= len(abrs):
+            return abrs[int(raw) - 1]
+        print(f"Please type a number from 1 to {len(abrs)}.")
+
+
+def convert_hook(d):
+    if d.get("status") == "started" and d.get("postprocessor") == "ExtractAudio":
+        print("  converting to mp3...")
+
+
+def progress_hook(d):
+    if d["status"] == "downloading":
+        total = d.get("total_bytes") or d.get("total_bytes_estimate")
+        done = d.get("downloaded_bytes", 0)
+        if total:
+            pct = done * 100 / total
+            bar = "#" * int(pct / 4)
+            speed = d.get("speed")
+            sp = f"{speed / 1_000_000:.1f} MB/s" if speed else ""
+            print(f"\r  [{bar:<25}] {pct:5.1f}%  {sp}   ", end="", flush=True)
+    elif d["status"] == "finished":
+        print("\r  [#########################] 100.0%            ")
+
+
+# ------------------------------------------------------------------- main
+def _fix_console():
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(errors="replace")
+        except Exception:
+            pass
+
+
+def self_update():
+    """Replace this script with the newest copy from GitHub."""
+    import urllib.request
+    me = os.path.abspath(sys.argv[0])
+    print(f"Checking {RAW_URL} ...")
+    try:
+        with urllib.request.urlopen(RAW_URL, timeout=30) as r:
+            new = r.read()
+    except Exception as e:
+        die(f"Couldn't download the update ({e}).\nIs the repo public and REPO set correctly?  ({REPO})")
+    if b"def main(" not in new or not new.startswith(b"#!"):
+        die("That download doesn't look like hoard - not replacing anything.")
+    if new == open(me, "rb").read():
+        print("hoard is already the latest version.")
+        return
+    tmp = me + ".new"
+    with open(tmp, "wb") as f:
+        f.write(new)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, me)
+    print("hoard updated.  (yt-dlp itself: run  hoard --update )")
+
+
+def main():
+    _fix_console()
+    maybe_reexec()
+    ap = argparse.ArgumentParser(prog="hoard", description="Download YouTube videos and Instagram reels.")
+    ap.add_argument("url", nargs="?", help="YouTube or Instagram link (put it in quotes)")
+    ap.add_argument("--cookies", metavar="BROWSER",
+                    help="use your logged-in browser session (safari, chrome, firefox, ...) "
+                         "- helps with Instagram links that demand a login")
+    ap.add_argument("--audio", action="store_true",
+                    help="YouTube only: download just the audio as an .mp3")
+    ap.add_argument("--login", action="store_true",
+                    help="save your Instagram login once (opens a login window)")
+    ap.add_argument("--paste", action="store_true",
+                    help="with --login: copy the login from the Network tab instead of using the login window")
+    ap.add_argument("--logout", action="store_true", help="forget the saved Instagram login")
+    ap.add_argument("--raw", nargs="?", const="CLIPBOARD", metavar="FILE",
+                    help="no login needed: save the photos/videos from a response you copied off the "
+                         "browser's Network tab (reads your clipboard, or a saved file)")
+    ap.add_argument("--update", action="store_true",
+                    help="update yt-dlp and gallery-dl (fixes most YouTube breakage)")
+    ap.add_argument("--self-update", action="store_true", help="update hoard itself from GitHub")
+    ap.add_argument("--setup-shell", action="store_true",
+                    help="one-time: lets you paste links without quotes (zsh)")
+    ap.add_argument("--doctor", action="store_true",
+                    help="check your setup (Python, yt-dlp, JS runtime, ffmpeg) and show fixes")
+    args = ap.parse_args()
+
+    if args.doctor:
+        doctor()
+        return
+    if args.update:
+        update()
+        return
+    if args.setup_shell:
+        setup_shell()
+        return
+    if args.self_update:
+        self_update()
+        return
+    if args.login:
+        login(paste=args.paste)
+        return
+    if args.logout:
+        logout()
+        return
+    if args.raw is not None:
+        raw_flow(args.raw)
+        return
+    link = args.url
+    if not link:  # no link typed: use the one on the clipboard
+        clip = read_clipboard().strip().split()
+        if clip and classify(clip[0].strip("'\"")):
+            link = clip[0]
+            print(f"Using the link on your clipboard: {link}")
+        else:
+            ap.error("give me a link - paste it after  hoard  or copy it first  (other commands: --login --raw --doctor --update)")
+
+    url = link.strip().strip("'\"")
+    kind = classify(url)
+    if kind is None:
+        die(NOT_FOUND)
+    if args.audio and kind != "youtube":
+        die("--audio only works with YouTube links.")
+
+    auth = pick_auth(args, kind)
+
+    # Instagram posts / dumps / stories: may hold several items -> let the user choose
+    gdl_state = None
+    if kind == "instagram" and is_post_or_story(url):
+        gdl_state = gallery_dl_flow(url, auth, soft=True)
+
+    yt_dlp = load_yt_dlp()
+
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        die("hoard needs ffmpeg to merge video and audio. Install one of:\n\n"
+            "    " + install_hint("ffmpeg") + "\n"
+            "    " + pip_cmd("imageio-ffmpeg") + "   (no Homebrew needed)\n")
+
+    base_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "logger": LOGGER,
+        "noplaylist": True,
+        "socket_timeout": 20,
+        "ffmpeg_location": ffmpeg,
+    }
+    runtimes = js_runtimes()
+    if runtimes:
+        base_opts["js_runtimes"] = runtimes
+    if auth and auth.get("file"):
+        base_opts["cookiefile"] = auth["file"]
+    elif auth:
+        base_opts["cookiesfrombrowser"] = (auth["browser"],)
+
+    if kind == "youtube":
+        age = ytdlp_age_days()
+        if age is not None and age >= 45:
+            print(f"(note: your yt-dlp is {age} days old - if this fails, run  hoard --update)")
+
+    # 1. look up the video
+    print("Looking up video..." + (" (YouTube can take 10-20 seconds)" if kind == "youtube" else ""))
+    try:
+        with yt_dlp.YoutubeDL(base_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except KeyboardInterrupt:
+        print("\nStopped.")
+        sys.exit(130)
+    except Exception as e:
+        msg = str(e).lower()
+        if "operation not permitted" in msg or "binarycookies" in msg:
+            die(COOKIE_PERM_HELP)
+        if kind == "instagram":
+            if gdl_state == "empty":
+                not_found_instagram(auth)
+            gallery_dl_flow(url, auth, soft=False)  # photos, carousels, stories
+        report_failure(e, kind)
+
+    if not info:
+        report_failure("yt-dlp returned nothing for this link", kind)
+    if info.get("_type") == "playlist" and info.get("entries"):
+        info = next((e for e in info["entries"] if e), None)
+        if not info:
+            report_failure("the playlist had no playable videos", kind)
+
+    title = info.get("title") or "video"
+    print(f"Found: {title}")
+
+    # 2. quality
+    if args.audio:
+        abrs = sorted({
+            round(f["abr"]) for f in info.get("formats", [])
+            if f.get("abr") and f.get("vcodec") in (None, "none")
+            and f.get("acodec") not in (None, "none")
+        })
+        if len(abrs) > 1:
+            kbps = ask_audio_quality(abrs)
+        elif abrs:
+            kbps = abrs[0]
+            print(f"Audio: only one quality available ({kbps} kbps).")
+        else:
+            kbps = None
+            print("Audio: using best available quality.")
+        fmt = f"ba[abr<={kbps}]/ba/b" if kbps else "ba/b"
+        sort = ["abr"]
+    elif kind == "youtube":
+        heights = sorted({
+            f["height"] for f in info.get("formats", [])
+            if f.get("height") and f.get("vcodec") not in (None, "none")
+        })
+        if not heights:
+            report_failure("YouTube returned no downloadable video formats", kind)
+        h = ask_quality(heights)
+        fmt = f"bv*[height={h}]+ba/b[height={h}]/bv*[height<={h}]+ba/b[height<={h}]"
+        sort = ["res", "vcodec:h264", "acodec:aac"]  # prefer files that play everywhere
+    else:
+        fmt = "bv*+ba/b"
+        sort = ["vcodec:h264", "acodec:aac"]
+        print("Instagram reel: using default (best) quality.")
+
+    # 3. where to save (Finder dialog)
+    state = load_state()
+    print("\nPick a folder in the " + where_word() + "...")
+    folder = choose_folder(state.get("last_folder"))
+    if not folder:
+        die("Cancelled - nothing downloaded.", 0)
+    state["last_folder"] = folder
+    save_state(state)
+
+    # 4. download
+    opts = dict(base_opts)
+    opts.update({
+        "format": fmt,
+        "format_sort": sort,
+        "outtmpl": os.path.join(folder, "%(title).150B.%(ext)s"),
+        "progress_hooks": [progress_hook],
+    })
+    if args.audio:
+        opts["postprocessors"] = [
+            {"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
+             "preferredquality": str(min(kbps, 320)) if kbps else "192"},
+            {"key": "FFmpegMetadata", "add_metadata": True},
+        ]
+        opts["postprocessor_hooks"] = [convert_hook]
+    else:
+        opts["merge_output_format"] = "mp4"
+    print(f"\nDownloading to {folder}")
+    # YouTube sometimes answers 403 for one kind of player client: if the first try fails,
+    # retry once through a different client before giving up.
+    attempts = [None, {"youtube": {"player_client": ["android_vr"]}}] if kind == "youtube" else [None]
+    result = None
+    for n, extra in enumerate(attempts):
+        run_opts = dict(opts)
+        if extra:
+            run_opts["extractor_args"] = extra
+        try:
+            with yt_dlp.YoutubeDL(run_opts) as ydl:
+                result = ydl.extract_info(url, download=True)
+            break
+        except KeyboardInterrupt:
+            print("\nStopped.")
+            sys.exit(130)
+        except Exception as e:
+            if n + 1 < len(attempts):
+                print("\n  That didn't work (" + clean_text(e)[:90] + ") - retrying a different way...")
+                continue
+            report_failure(e, kind)
+
+    path = None
+    if result:
+        if result.get("_type") == "playlist" and result.get("entries"):
+            result = next((e for e in result["entries"] if e), result)
+        reqs = result.get("requested_downloads") or []
+        if reqs:
+            path = reqs[0].get("filepath")
+    if kind == "instagram" and path:
+        path = fix_video_file(path)
+    print(f"\nDone: {path or folder}")
+
+
+if __name__ == "__main__":
+    main()
