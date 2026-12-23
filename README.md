@@ -7,12 +7,12 @@ private stories - from one command. Paste a link, that's it.
 
 **macOS / Linux**
 ```sh
-curl -fsSL https://raw.githubusercontent.com/starman104/hoard/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USERNAME/hoard/main/install.sh | sh
 ```
 
 **Windows (PowerShell)**
 ```powershell
-irm https://raw.githubusercontent.com/starman104/hoard/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/YOUR_GITHUB_USERNAME/hoard/main/install.ps1 | iex
 ```
 
 Open a **new** terminal afterwards - `hoard` then works from any folder. The installer needs Python 3.10+ and puts
@@ -21,16 +21,18 @@ your system Python.
 
 ## Use
 
+**Always put the link in quotes** (`'...'`). Without them zsh and other shells choke on `?` and `&` in links
+(`zsh: no matches found`).
+
 ```sh
-hoard https://youtu.be/abc123            # choose quality by number
-hoard https://youtu.be/abc123 --audio    # mp3 + bitrate choice (YouTube only)
-hoard https://www.instagram.com/reel/... # best quality, no questions
-hoard https://www.instagram.com/p/...    # photo/carousel: pick which items
-hoard                                    # no link? uses the one on your clipboard
+hoard 'https://youtu.be/abc123'            # choose quality by number
+hoard 'https://youtu.be/abc123' --audio    # mp3 + bitrate choice (YouTube only)
+hoard 'https://www.instagram.com/reel/...' # best quality, no questions
+hoard 'https://www.instagram.com/p/...'    # photo/carousel: pick which items
+hoard                                      # no link? uses the one on your clipboard
 ```
 
-A folder picker asks where to save (it remembers the last one). Links containing `&` need quotes in every shell -
-or copy the link and run plain `hoard`.
+A folder picker asks where to save (it remembers the last one).
 
 | Command | What it does |
 |---|---|
@@ -40,7 +42,7 @@ or copy the link and run plain `hoard`.
 | `hoard --update` | Update yt-dlp & friends (fixes most YouTube breakage) |
 | `hoard --self-update` | Update hoard itself from this repo |
 | `hoard --doctor` | Check what's installed and what's missing |
-| `hoard --setup-shell` | zsh only: paste links without quotes (the installer already runs this) |
+| `hoard --setup-shell` | Optional, zsh only: lets you skip the quotes. Links with `&` still need them. |
 
 Instagram videos are automatically converted to H.264/AAC when needed, so they play in QuickTime, not just browsers.
 
