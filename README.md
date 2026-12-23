@@ -7,12 +7,12 @@ private stories - from one command. Paste a link, that's it.
 
 **macOS / Linux**
 ```sh
-curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USERNAME/hoard/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/starman104/hoard/main/install.sh | sh
 ```
 
 **Windows (PowerShell)**
 ```powershell
-irm https://raw.githubusercontent.com/YOUR_GITHUB_USERNAME/hoard/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/starman104/hoard/main/install.ps1 | iex
 ```
 
 Open a **new** terminal afterwards - `hoard` then works from any folder. The installer needs Python 3.10+ and puts
