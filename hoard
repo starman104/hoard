@@ -106,7 +106,7 @@ def save_state(state):
 
 IS_MAC = sys.platform == "darwin"
 IS_WIN = os.name == "nt"
-REPO = "YOUR_GITHUB_USERNAME/hoard"   # install.sh / publish.sh fill this in
+REPO = "starman104/hoard"   # install.sh / publish.sh fill this in
 RAW_URL = f"https://raw.githubusercontent.com/{REPO}/main/hoard"
 
 
