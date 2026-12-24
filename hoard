@@ -12,6 +12,7 @@ Usage:
     hoard '<insta post>'                # photo dumps: lists the items, you pick (1,3,5-7)
     hoard --doctor                      # check your setup (Python, yt-dlp, JS runtime, ffmpeg)
     hoard --update                      # update yt-dlp + helpers (fixes most YouTube breakage)
+    hoard '<link>' --audio --metadata   # mp3 with artist/album/track tags + cover art (playlists get an .m3u8 too)
     hoard 'youtube playlist link'       # whole playlist -> its own folder (add --audio for mp3s)
     hoard --setup-shell                 # ONE-TIME: lets you paste links WITHOUT quotes (zsh)
     hoard --self-update                 # update hoard itself from GitHub
@@ -1326,6 +1327,64 @@ def progress_hook(d):
 
 
 # ------------------------------------------------------------------- main
+# ------------------------------------------------ --audio --metadata (tags + cover art)
+def make_tagger(yt_dlp, album=None, track=None, album_artist=None):
+    """A yt-dlp post-processor that cleans up the tags before they are written: artist (without
+    ' - Topic'), title (without 'Artist - '), album, track number. For playlists: the playlist is the album."""
+    from yt_dlp.postprocessor.common import PostProcessor
+
+    class HoardTags(PostProcessor):
+        def run(self, info):
+            art = (info.get("artist") or ", ".join(info.get("artists") or []) or info.get("creator")
+                   or info.get("uploader") or "")
+            art = re.sub(r"\s*-\s*Topic$", "", art).strip()
+            title = (info.get("track") or info.get("title") or "").strip()
+            if art and title.lower().startswith(art.lower() + " - "):
+                title = title[len(art) + 3:].strip()
+            info["artist"], info["track"] = art, title
+            info["album"] = album or info.get("album") or title
+            if track:
+                info["track_number"] = track
+            info["album_artist"] = album_artist or info.get("album_artist") or art
+            info["description"] = ""   # keep tags small; the source link stays in the comment tag
+            return [], info
+
+    return HoardTags()
+
+
+def audio_postprocessors(kbps, metadata):
+    pps = []
+    if metadata:   # thumbnail -> square jpg (album cover) before it gets embedded
+        pps.append({"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"})
+    pps.append({"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
+                "preferredquality": str(min(kbps, 320)) if kbps else "192"})
+    pps.append({"key": "FFmpegMetadata", "add_metadata": True})
+    if metadata:
+        pps.append({"key": "EmbedThumbnail", "already_have_thumbnail": False})
+    return pps
+
+
+COVER_ARGS = {"thumbnailsconvertor+ffmpeg_o": ["-vf", "crop='min(iw,ih)':'min(iw,ih)'", "-q:v", "2"]}
+
+
+def write_m3u8(folder, name, chosen_prefixes):
+    """<folder>/<name>.m3u8 listing the saved tracks in playlist order (relative paths)."""
+    lines = ["#EXTM3U"]
+    files = sorted(os.listdir(folder))
+    for prefix in chosen_prefixes:
+        for fn in files:
+            if fn.startswith(prefix) and fn.lower().endswith(".mp3"):
+                lines.append(f"#EXTINF:-1,{os.path.splitext(fn[len(prefix):])[0]}")
+                lines.append(fn)
+                break
+    if len(lines) == 1:
+        return None
+    path = os.path.join(folder, safe_dirname(name) + ".m3u8")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return path
+
+
 # --------------------------------------------------------- YouTube playlists
 def playlist_id(url):
     """The playlist id if this is a pure playlist link (youtube.com/playlist?list=...), else None."""
@@ -1343,7 +1402,7 @@ def _list_id(url):
     return ids[0] if ids else None
 
 
-def playlist_flow(yt_dlp, base_opts, url, audio):
+def playlist_flow(yt_dlp, base_opts, url, audio, metadata=False):
     """Whole playlist: list it, pick videos, pick quality once, save into <folder>/<playlist name>/
     as '01 - Title.mp4' with a per-video progress line. A video that fails doesn't stop the rest."""
     plid = playlist_id(url) or _list_id(url)
@@ -1417,14 +1476,15 @@ def playlist_flow(yt_dlp, base_opts, url, audio):
 
     opts = dict(base_opts, noplaylist=True, format=fmt, format_sort=sort, progress_hooks=[progress_hook])
     if audio:
-        opts["postprocessors"] = [
-            {"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
-             "preferredquality": str(min(kbps, 320)) if kbps else "192"},
-            {"key": "FFmpegMetadata", "add_metadata": True}]
+        opts["postprocessors"] = audio_postprocessors(kbps, metadata)
         opts["postprocessor_hooks"] = [convert_hook]
+        if metadata:
+            opts["writethumbnail"] = True
+            opts["postprocessor_args"] = COVER_ARGS
     else:
         opts["merge_output_format"] = "mp4"
     ext = "mp3" if audio else "mp4"
+    is_album = (plid or "").startswith("OLAK5uy")
     attempts = [None, {"youtube": {"player_client": ["android_vr"]}}]
 
     print(f"\nDownloading {len(chosen)} video{'s' if len(chosen) != 1 else ''} to {folder}")
@@ -1446,6 +1506,10 @@ def playlist_flow(yt_dlp, base_opts, url, audio):
                 ro["extractor_args"] = extra
             try:
                 with yt_dlp.YoutubeDL(ro) as ydl:
+                    if audio and metadata:
+                        ydl.add_post_processor(
+                            make_tagger(yt_dlp, album=name, track=idx,
+                                        album_artist=None if is_album else "Various Artists"), when="before_dl")
                     ydl.extract_info(watch(e), download=True)
                 err = None
                 break
@@ -1463,6 +1527,10 @@ def playlist_flow(yt_dlp, base_opts, url, audio):
             print(f"  Skipped: {reason}")
             failed.append((idx, title, reason))
 
+    if audio and metadata and (done or skipped):
+        m3u = write_m3u8(folder, name, [f"{i:0{width}d} - " for i in chosen])
+        if m3u:
+            print(f"\nPlaylist file: {m3u}")
     print(f"\nDone: {done} saved" + (f", {skipped} already there" if skipped else "") +
           (f", {len(failed)} failed" if failed else "") + f"  ->  {folder}")
     for idx, title, reason in failed:
@@ -1511,6 +1579,8 @@ def main():
     ap.add_argument("--cookies", metavar="BROWSER",
                     help="use your logged-in browser session (safari, chrome, firefox, ...) "
                          "- helps with Instagram links that demand a login")
+    ap.add_argument("--metadata", action="store_true",
+                    help="with --audio: write artist/album/track tags and embed the thumbnail as cover art")
     ap.add_argument("--playlist", action="store_true",
                     help="YouTube: download the whole playlist a video link belongs to")
     ap.add_argument("--audio", action="store_true",
@@ -1568,6 +1638,8 @@ def main():
         die(NOT_FOUND)
     if args.audio and kind != "youtube":
         die("--audio only works with YouTube links.")
+    if args.metadata and not args.audio:
+        die("--metadata goes with --audio, e.g.  hoard '<link>' --audio --metadata")
 
     auth = pick_auth(args, kind)
 
@@ -1606,7 +1678,7 @@ def main():
             print(f"(note: your yt-dlp is {age} days old - if this fails, run  hoard --update)")
 
     if kind == "youtube" and (playlist_id(url) or (args.playlist and _list_id(url))):
-        playlist_flow(yt_dlp, base_opts, url, args.audio)
+        playlist_flow(yt_dlp, base_opts, url, args.audio, args.metadata)
     elif args.playlist and kind == "youtube":
         print("(this link has no playlist in it - downloading just the video)")
 
@@ -1688,12 +1760,11 @@ def main():
         "progress_hooks": [progress_hook],
     })
     if args.audio:
-        opts["postprocessors"] = [
-            {"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
-             "preferredquality": str(min(kbps, 320)) if kbps else "192"},
-            {"key": "FFmpegMetadata", "add_metadata": True},
-        ]
+        opts["postprocessors"] = audio_postprocessors(kbps, args.metadata)
         opts["postprocessor_hooks"] = [convert_hook]
+        if args.metadata:
+            opts["writethumbnail"] = True
+            opts["postprocessor_args"] = COVER_ARGS
     else:
         opts["merge_output_format"] = "mp4"
     print(f"\nDownloading to {folder}")
@@ -1707,6 +1778,8 @@ def main():
             run_opts["extractor_args"] = extra
         try:
             with yt_dlp.YoutubeDL(run_opts) as ydl:
+                if args.audio and args.metadata:
+                    ydl.add_post_processor(make_tagger(yt_dlp), when="before_dl")
                 result = ydl.extract_info(url, download=True)
             break
         except KeyboardInterrupt:
